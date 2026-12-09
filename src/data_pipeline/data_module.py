@@ -110,24 +110,30 @@ class SegmentationDataModule(pl.LightningDataModule):
             raise ValueError(f"{patients_path} has no patient for sample IDs: {missing}")
         return groups.to_numpy()
 
-    def _make_folds(self, sample_ids, groups, dataset_dir):
-        """Patient-level folds: GroupKFold into n_splits parts, keep the first n_folds."""
-        splitter = GroupKFold(
-            n_splits=self.cv_config["n_splits"],
-            shuffle=True,
-            random_state=self.training_config["seed"],
-        )
-        folds = list(splitter.split(sample_ids, groups=groups))[: self.n_folds]
-        print(f"Validation patients per fold for {dataset_dir.name}:")
-        for fold, (train_idx, val_idx) in enumerate(folds):
-            if len(train_idx) == 0 or len(val_idx) == 0:
-                raise ValueError(f"Empty train or validation set after splitting {dataset_dir}")
-            val_patients = sorted(set(groups[val_idx].tolist()))
-            print(
-                f"  fold {fold}: {val_patients} "
-                f"({len(val_idx)}/{len(sample_ids)} images, {len(val_idx) / len(sample_ids):.0%})"
-            )
-        return folds
+    def _make_folds(self, split_sources):
+        """One patient-level split shared by all 'split' datasets.
+
+        GroupKFold (no shuffle) assigns patients greedily so every fold gets a similar
+        number of images. Splitting all datasets jointly keeps a patient in the same fold
+        everywhere (e.g. thyroid and nodule datasets of the same patients).
+        Returns the set of validation patients for each of the first n_folds folds.
+        """
+        if not split_sources:
+            return []
+
+        groups = np.concatenate([source["groups"] for source in split_sources])
+        splitter = GroupKFold(n_splits=self.cv_config["n_splits"])
+        folds = list(splitter.split(groups, groups=groups))[: self.n_folds]
+        val_patients = [set(groups[val_idx].tolist()) for _, val_idx in folds]
+
+        print(f"Validation patients per fold (n_splits={self.cv_config['n_splits']}):")
+        for fold, patients in enumerate(val_patients):
+            print(f"  fold {fold}: {sorted(patients)}")
+            for source in split_sources:
+                n_val = int(np.isin(source["groups"], list(patients)).sum())
+                n_all = len(source["groups"])
+                print(f"    {source['dataset_dir'].name}: {n_val}/{n_all} images ({n_val / n_all:.0%})")
+        return val_patients
 
     def _per_sample_class_counts(self, dataset_dir, sample_ids, task_name):
         dataset = SegmentationDataset(
@@ -158,12 +164,15 @@ class SegmentationDataModule(pl.LightningDataModule):
             }
             if section == "split":
                 source["groups"] = self._load_patient_groups(manifest, dataset_dir)
-                source["folds"] = self._make_folds(source["sample_ids"], source["groups"], dataset_dir)
             if section in ("split", "train"):
                 source["class_counts"] = self._per_sample_class_counts(
                     dataset_dir, source["sample_ids"], task_name
                 )
             self.sources.append(source)
+
+        self.val_patients_per_fold = self._make_folds(
+            [source for source in self.sources if source["section"] == "split"]
+        )
 
     def setup(self, stage=None):
         """Compute all folds once; datasets are built by set_fold()."""
@@ -202,8 +211,9 @@ class SegmentationDataModule(pl.LightningDataModule):
             split = None
 
             if section == "split":
-                train_idx, val_idx = source["folds"][fold]
                 groups = source["groups"]
+                is_val = np.isin(groups, list(self.val_patients_per_fold[fold]))
+                train_idx, val_idx = np.flatnonzero(~is_val), np.flatnonzero(is_val)
                 split = {
                     "dataset_dir": str(dataset_dir),
                     "fold": fold,
