@@ -1,13 +1,13 @@
-"""LightningDataModule splitting a prepared segmentation manifest."""
+"""LightningDataModule with patient-level (cross-validation) splitting."""
 
 import csv
-import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytorch_lightning as pl
 import torch
+from sklearn.model_selection import GroupKFold
 from torch.utils.data import ConcatDataset, DataLoader
 
 from src.data_pipeline.dataset import SegmentationDataset
@@ -29,6 +29,10 @@ class SegmentationDataModule(pl.LightningDataModule):
     def __init__(self, config, dataset_dirs):
         super().__init__()
         self.config = config
+        self.cv_config = config["cross_validation"]
+        self.n_folds = self.cv_config["n_folds"]
+        self.fold = 0
+        self.sources = None
         self.dataset_dirs = {
             section: {
                 task_name: [Path(path) for path in paths]
@@ -38,8 +42,6 @@ class SegmentationDataModule(pl.LightningDataModule):
         }
         self.dataset_config = config["data"]
         self.training_config = config["training"]
-        self.generator = make_generator(self.training_config["seed"] + 30)
-
         self._create_class_name_mappings()
 
         class_counts = {len(mapping) for mapping in self.class_name_mappings.values()}
@@ -48,6 +50,7 @@ class SegmentationDataModule(pl.LightningDataModule):
         self.num_classes = 2
 
         print(f'Class name mappings: {self.class_name_mappings}')
+
 
 
     def _create_class_name_mappings(self):
@@ -89,118 +92,156 @@ class SegmentationDataModule(pl.LightningDataModule):
             for row in classes
         }
 
-    def _find_split_file(self, dataset_dir):
-        json_files = sorted(dataset_dir.glob("*.json"))
+    def _load_patient_groups(self, manifest, dataset_dir):
+        """Return the patient ID of every manifest row (same order as the manifest)."""
+        patients_path = dataset_dir / "patients.csv"
+        if not patients_path.exists():
+            raise FileNotFoundError(f"Patient-level split requires {patients_path}")
 
-        if not json_files:
-            raise FileNotFoundError(f"No JSON split file found in {dataset_dir}")
+        patients = pd.read_csv(patients_path, dtype=str)
+        required = {"sample_id", "patient"}
+        if not required.issubset(patients.columns):
+            raise ValueError(f"{patients_path} must contain: {sorted(required)}")
 
-        return json_files[0]
+        sample_to_patient = dict(zip(patients["sample_id"], patients["patient"]))
+        groups = manifest["sample_id"].astype(str).map(sample_to_patient)
+        if groups.isna().any():
+            missing = manifest.loc[groups.isna(), "sample_id"].tolist()
+            raise ValueError(f"{patients_path} has no patient for sample IDs: {missing}")
+        return groups.to_numpy()
 
-    def _split_manifest(self, manifest, dataset_dir):
-        if len(manifest) < 2:
-            raise ValueError("Need at least two samples for non-empty train and validation sets")
+    def _make_folds(self, sample_ids, groups, dataset_dir):
+        """Patient-level folds: GroupKFold into n_splits parts, keep the first n_folds."""
+        splitter = GroupKFold(
+            n_splits=self.cv_config["n_splits"],
+            shuffle=True,
+            random_state=self.training_config["seed"],
+        )
+        folds = list(splitter.split(sample_ids, groups=groups))[: self.n_folds]
+        for train_idx, val_idx in folds:
+            if len(train_idx) == 0 or len(val_idx) == 0:
+                raise ValueError(f"Empty train or validation set after splitting {dataset_dir}")
+        return folds
 
-        split_path = self._find_split_file(dataset_dir)
-        with split_path.open("r", encoding="utf-8") as file:
-            split_data = json.load(file)
+    def _per_sample_class_counts(self, dataset_dir, sample_ids, task_name):
+        dataset = SegmentationDataset(
+            dataset_dir,
+            sample_ids.tolist(),
+            self.dataset_config["image_size"],
+            self.num_classes,
+            task_name,
+        )
+        return np.stack([
+            np.bincount(mask.ravel(), minlength=self.num_classes)
+            for mask in dataset.iter_masks()
+        ]).astype(np.int64)
 
-        train_ids = split_data["train"]
-        val_ids = split_data["val"]
+    def _prepare_sources(self):
+        """Read manifests, compute folds and per-sample class counts once for all folds."""
+        self.sources = []
+        for section, task_name, dataset_dir in self._iter_dataset_dirs():
+            if section not in ("split", "train", "val"):
+                raise ValueError(f"Unknown dataset section: {section}")
 
-        manifest_ids = set(manifest["sample_id"].tolist())
-
-        unknown_train_ids = set(train_ids) - manifest_ids
-        unknown_val_ids = set(val_ids) - manifest_ids
-
-        if unknown_train_ids or unknown_val_ids:
-            raise ValueError(
-                f"Split file {split_path} contains unknown sample IDs:\n"
-                f"  Train: {sorted(unknown_train_ids)}\n"
-                f"  Val: {sorted(unknown_val_ids)}"
-            )
-
-        if set(train_ids) & set(val_ids):
-            raise ValueError(
-                f"Split file {split_path} contains overlapping sample IDs:\n"
-                f"  Overlap: {sorted(set(train_ids) & set(val_ids))}"
-            )
-
-        return train_ids, val_ids, split_path
-
-    def _class_counts(self, dataset):
-        counts = np.zeros(self.num_classes, dtype=np.int64)
-        for mask in dataset.iter_masks():
-            counts += np.bincount(mask.ravel(), minlength=self.num_classes)
-        return counts
+            manifest = pd.read_csv(dataset_dir / "manifest.csv")
+            source = {
+                "section": section,
+                "task_name": task_name,
+                "dataset_dir": dataset_dir,
+                "sample_ids": manifest["sample_id"].to_numpy(),
+            }
+            if section == "split":
+                source["groups"] = self._load_patient_groups(manifest, dataset_dir)
+                source["folds"] = self._make_folds(source["sample_ids"], source["groups"], dataset_dir)
+            if section in ("split", "train"):
+                source["class_counts"] = self._per_sample_class_counts(
+                    dataset_dir, source["sample_ids"], task_name
+                )
+            self.sources.append(source)
 
     def setup(self, stage=None):
-        if hasattr(self, "train_dataset"):
-            return
+        """Compute all folds once; datasets are built by set_fold()."""
+        if self.sources is None:
+            self._prepare_sources()
+
+    def set_fold(self, fold):
+        """Pick a precomputed fold: build its train/val datasets and class weights."""
+        if self.sources is None:
+            raise RuntimeError("Call setup() before set_fold()")
+        if not 0 <= fold < self.n_folds:
+            raise ValueError(f"Fold {fold} out of range for n_folds={self.n_folds}")
+        self.fold = fold
+        self.generator = make_generator(self.training_config["seed"] + 30)
 
         train_datasets = []
         val_datasets = []
-
         class_counts = {
             task_name: np.zeros(self.num_classes, dtype=np.int64)
             for task_name in self.class_name_mappings
         }
-
         self.class_weights = {}
-        self.split_paths = []
+        self.splits = []
         self.dataset_info = {
-            task_name: {
-                "classes": mapping,
-                "sources": []
-            }
+            task_name: {"classes": mapping, "sources": []}
             for task_name, mapping in self.class_name_mappings.items()
         }
 
-        for section, task_name, dataset_dir in self._iter_dataset_dirs():
-            manifest = pd.read_csv(dataset_dir / "manifest.csv")
-            split_path = None
+        for source in self.sources:
+            section = source["section"]
+            task_name = source["task_name"]
+            dataset_dir = source["dataset_dir"]
+            sample_ids = source["sample_ids"]
+            all_idx = np.arange(len(sample_ids))
+            no_idx = np.array([], dtype=np.int64)
+            split = None
 
             if section == "split":
-                train_ids, val_ids, split_path = self._split_manifest(manifest, dataset_dir)
-                self.split_paths.append((task_name, split_path))
+                train_idx, val_idx = source["folds"][fold]
+                groups = source["groups"]
+                split = {
+                    "dataset_dir": str(dataset_dir),
+                    "fold": fold,
+                    "n_splits": self.cv_config["n_splits"],
+                    "train_patients": sorted(set(groups[train_idx].tolist())),
+                    "val_patients": sorted(set(groups[val_idx].tolist())),
+                    "train": sample_ids[train_idx].tolist(),
+                    "val": sample_ids[val_idx].tolist(),
+                }
+                self.splits.append((task_name, split))
             elif section == "train":
-                train_ids = manifest["sample_id"].tolist()
-                val_ids = []
-            elif section == "val":
-                train_ids = []
-                val_ids = manifest["sample_id"].tolist()
+                train_idx, val_idx = all_idx, no_idx
             else:
-                raise ValueError(f"Unknown dataset section: {section}")
+                train_idx, val_idx = no_idx, all_idx
 
-            if train_ids:
-                train_dataset = SegmentationDataset(
+            if len(train_idx):
+                train_datasets.append(SegmentationDataset(
                     dataset_dir,
-                    train_ids,
+                    sample_ids[train_idx].tolist(),
                     self.dataset_config["image_size"],
                     self.num_classes,
                     task_name,
                     augmentation=self.dataset_config["augmentation"],
-                )
-                train_datasets.append(train_dataset)
-                class_counts[task_name] += self._class_counts(train_dataset)
+                ))
+                class_counts[task_name] += source["class_counts"][train_idx].sum(axis=0)
 
-            if val_ids:
-                val_dataset = SegmentationDataset(
+            if len(val_idx):
+                val_datasets.append(SegmentationDataset(
                     dataset_dir,
-                    val_ids,
+                    sample_ids[val_idx].tolist(),
                     self.dataset_config["image_size"],
                     self.num_classes,
                     task_name,
-                )
-                val_datasets.append(val_dataset)
+                ))
 
             self.dataset_info[task_name]["sources"].append({
                 "dataset_dir": str(dataset_dir),
                 "section": section,
-                "split": str(split_path) if split_path else None,
-                "num_samples": len(manifest),
-                "num_train": len(train_ids),
-                "num_val": len(val_ids),
+                "fold": fold if split else None,
+                "num_train_patients": len(split["train_patients"]) if split else None,
+                "num_val_patients": len(split["val_patients"]) if split else None,
+                "num_samples": len(sample_ids),
+                "num_train": len(train_idx),
+                "num_val": len(val_idx),
             })
 
         for task_name, counts in class_counts.items():

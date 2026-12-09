@@ -6,3 +6,4 @@ pandas>=2.0,<3
 Pillow>=10,<13
 tensorboard>=2.14,<3
 rich>=13,<15
+scikit-learn>=1.6,<2

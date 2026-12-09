@@ -22,6 +22,10 @@
       ]
     }
   },
+  "cross_validation": {
+    "n_splits": 5,
+    "n_folds": 5
+  },
   "paths": {
     "output_root": "outputs",
     "input_checkpoint": "input_checkpoints/best_model.pth"

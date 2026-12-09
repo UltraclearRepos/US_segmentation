@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from src.utils.config import load_config
+from src.utils.config import fold_dir, load_config
 from src.data_pipeline.data_module import SegmentationDataModule
 from src.evaluation.diagnostics import generate_validation_diagnostics
 from src.model.model_wrapper import SegmentationModelWrapper
@@ -14,6 +14,7 @@ from src.model.model_wrapper import SegmentationModelWrapper
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-dir", required=True, help="Path to a finished run.")
+    parser.add_argument("--fold", type=int, default=0, help="Fold to use when the run used cross-validation.")
     parser.add_argument("--checkpoint-name", help="Optional checkpoint path.")
     parser.add_argument("--split", default="val", help="Dataset split to use for diagnostics.")
     return parser.parse_args()
@@ -35,9 +36,11 @@ def main():
     args = parse_args()
     run_dir = Path(args.run_dir).expanduser().resolve()
     config = load_config(run_dir / "config.json")
+    run_dir = fold_dir(run_dir, config, args.fold)
 
     data_module = SegmentationDataModule(config, config["datasets"])
     data_module.setup()
+    data_module.set_fold(args.fold)
     model = SegmentationModelWrapper(
         config=config,
         class_weights=data_module.class_weights,

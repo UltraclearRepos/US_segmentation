@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 from torch.utils.data import ConcatDataset
 
-from src.utils.config import load_config
+from src.utils.config import fold_dir, load_config
 from src.data_pipeline.dataset import SegmentationDataset
 from src.evaluation.diagnostics import generate_validation_diagnostics
 from src.model.model_wrapper import SegmentationModelWrapper
@@ -18,6 +18,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-dir", required=True, help="Path to a finished run.")
     parser.add_argument("--dataset-dir", required=True, help="Path to a prepared dataset.")
+    parser.add_argument("--fold", type=int, default=0, help="Fold to use when the run used cross-validation.")
     parser.add_argument("--checkpoint-name", help="Optional checkpoint file name.")
     parser.add_argument("--task", required=True, help="Task head to use (e.g. thyroid, nodule).")
     return parser.parse_args()
@@ -37,6 +38,7 @@ def main():
     run_dir = Path(args.run_dir).expanduser().resolve()
     dataset_dir = Path(args.dataset_dir).expanduser().resolve()
     config = load_config(run_dir / "config.json")
+    run_dir = fold_dir(run_dir, config, args.fold)
 
     checkpoint_path = find_checkpoint(run_dir, args.checkpoint_name)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)

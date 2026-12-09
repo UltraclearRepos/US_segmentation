@@ -11,7 +11,7 @@ def load_config(path):
     with p.open(encoding="utf-8") as f:
         config = json.load(f)
 
-    missing = {"datasets", "paths", "data", "model", "training", "loss"} - set(config)
+    missing = {"datasets", "paths", "data", "model", "training", "loss", "cross_validation"} - set(config)
     if missing:
         raise ValueError(f"Missing config sections: {sorted(missing)}")
 
@@ -56,5 +56,32 @@ def load_config(path):
             resolved_datasets[section][task_name] = resolved_paths
 
     config["datasets"] = resolved_datasets
-    
+
+    _validate_cross_validation(config)
+
     return config
+
+
+def _validate_cross_validation(config):
+    """n_splits: GroupKFold parts (val = 1/n_splits of patients); n_folds: how many of them to train."""
+    cv = config["cross_validation"]
+
+    def is_int(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    n_splits = cv.get("n_splits")
+    n_folds = cv.get("n_folds")
+    if not is_int(n_splits) or n_splits < 2:
+        raise ValueError("cross_validation.n_splits must be an integer >= 2")
+    if not is_int(n_folds) or not 1 <= n_folds <= n_splits:
+        raise ValueError("cross_validation.n_folds must be an integer in [1, n_splits]")
+
+    if n_folds > 1 and not any(config["datasets"]["split"].values()):
+        raise ValueError("cross_validation.n_folds > 1 requires at least one dataset in 'datasets.split'")
+
+
+def fold_dir(run_dir, config, fold):
+    """Output directory of a fold: the run itself for a single split, run/fold_<k> otherwise."""
+    if config["cross_validation"]["n_folds"] == 1:
+        return run_dir
+    return run_dir / f"fold_{fold}"
