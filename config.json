@@ -1,26 +1,16 @@
 {
-  "run_name": 5,
+  "run_name": 1,
   "datasets": {
     "split": {
       "thyroid": [
-        "data/prepared/PIUR_dataset_axial_001"
-      ]
-    },
-    "train": {
-      "thyroid": [
-        "data/prepared/tg3k",
-        "data/prepared/SegThy_dataset_axial"
+        "data/prepared/agar_dataset"
       ],
       "nodule": [
-        "data/prepared/tn3k",
-        "data/prepared/ThyroidXL_dataset"
+        "data/prepared/agar_dataset_nodule"
       ]
     },
-    "val": {
-      "nodule": [
-        "data/prepared/TNUI_2021_dataset"
-      ]
-    }
+    "train": {},
+    "val": {}
   },
   "cross_validation": {
     "n_splits": 5,

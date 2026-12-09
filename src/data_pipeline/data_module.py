@@ -118,9 +118,15 @@ class SegmentationDataModule(pl.LightningDataModule):
             random_state=self.training_config["seed"],
         )
         folds = list(splitter.split(sample_ids, groups=groups))[: self.n_folds]
-        for train_idx, val_idx in folds:
+        print(f"Validation patients per fold for {dataset_dir.name}:")
+        for fold, (train_idx, val_idx) in enumerate(folds):
             if len(train_idx) == 0 or len(val_idx) == 0:
                 raise ValueError(f"Empty train or validation set after splitting {dataset_dir}")
+            val_patients = sorted(set(groups[val_idx].tolist()))
+            print(
+                f"  fold {fold}: {val_patients} "
+                f"({len(val_idx)}/{len(sample_ids)} images, {len(val_idx) / len(sample_ids):.0%})"
+            )
         return folds
 
     def _per_sample_class_counts(self, dataset_dir, sample_ids, task_name):
