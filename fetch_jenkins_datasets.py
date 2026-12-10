@@ -70,24 +70,17 @@ def load_dataset_paths(config_path: Path) -> list[Path]:
     paths: list[Path] = []
     seen: set[Path] = set()
     for section in DATASET_SECTIONS:
-        tasks = datasets.get(section)
-        if not isinstance(tasks, dict):
-            raise ValueError(f"Config datasets.{section} must be an object")
+        section_paths = datasets.get(section)
+        if not isinstance(section_paths, list):
+            raise ValueError(f"Config datasets.{section} must be a list of paths")
 
-        for task_name, task_paths in tasks.items():
-            if not isinstance(task_paths, list):
-                raise ValueError(
-                    f"Config datasets.{section}.{task_name} must be a list of paths"
-                )
-            for value in task_paths:
-                if not isinstance(value, str) or not value.strip():
-                    raise ValueError(
-                        f"Config datasets.{section}.{task_name} contains an invalid path"
-                    )
-                path = Path(value)
-                if path not in seen:
-                    seen.add(path)
-                    paths.append(path)
+        for value in section_paths:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Config datasets.{section} contains an invalid path")
+            path = Path(value)
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
 
     if not paths:
         raise ValueError("Config does not reference any datasets")

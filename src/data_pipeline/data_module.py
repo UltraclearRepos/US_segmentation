@@ -1,6 +1,9 @@
-"""LightningDataModule with patient-level (cross-validation) splitting."""
+"""LightningDataModule with patient-level (cross-validation) splitting.
 
-import csv
+Tasks are not configured: every <task>_mask_path column of the dataset manifests
+is a task, and each sample trains every head it has a mask for.
+"""
+
 from pathlib import Path
 
 import numpy as np
@@ -10,19 +13,20 @@ import torch
 from sklearn.model_selection import GroupKFold
 from torch.utils.data import ConcatDataset, DataLoader
 
-from src.data_pipeline.dataset import SegmentationDataset
+from src.data_pipeline.dataset import (
+    SegmentationCollate,
+    SegmentationDataset,
+    manifest_tasks,
+    read_manifest,
+)
 from src.utils.utils import make_generator, worker_init_fn
 
 
-def segmentation_collate(batch):
-    """Stack model-sized tensors and keep native-sized masks as a list."""
-    images, resized_masks, original_masks, task_names = zip(*batch)
-    return (
-        torch.stack(images),
-        torch.stack(resized_masks),
-        list(original_masks),
-        task_names,
-    )
+NUM_CLASSES = 2  # every task is binary: 0 = background, 1 = task
+
+
+def class_name_mapping(task_name):
+    return {0: "background", 1: task_name}
 
 
 class SegmentationDataModule(pl.LightningDataModule):
@@ -34,63 +38,28 @@ class SegmentationDataModule(pl.LightningDataModule):
         self.fold = 0
         self.sources = None
         self.dataset_dirs = {
-            section: {
-                task_name: [Path(path) for path in paths]
-                for task_name, paths in tasks.items()
-            }
-            for section, tasks in dataset_dirs.items()
+            section: [Path(path) for path in paths]
+            for section, paths in dataset_dirs.items()
         }
         self.dataset_config = config["data"]
         self.training_config = config["training"]
-        self._create_class_name_mappings()
+        self.num_classes = NUM_CLASSES
 
-        class_counts = {len(mapping) for mapping in self.class_name_mappings.values()}
-        if class_counts != {2}:
-            raise ValueError("Each task must have exactly two classes")
-        self.num_classes = 2
+        tasks = []
+        for _, dataset_dir in self._iter_dataset_dirs():
+            for task_name in manifest_tasks(read_manifest(dataset_dir)):
+                if task_name not in tasks:
+                    tasks.append(task_name)
+        self.tasks = tasks
+        self.class_name_mappings = {task: class_name_mapping(task) for task in tasks}
+        self.collate = SegmentationCollate(tasks)
 
-        print(f'Class name mappings: {self.class_name_mappings}')
-
-
-
-    def _create_class_name_mappings(self):
-        self.class_name_mappings = {}
-        for section, task_name, dataset_dir in self._iter_dataset_dirs():
-            mapping = self._load_classes(dataset_dir / "classes.csv")
-
-            if task_name in self.class_name_mappings:
-                if mapping != self.class_name_mappings[task_name]:
-                    raise ValueError(
-                        f"Class name mapping for task '{task_name}' is inconsistent across datasets"
-                    )
-            else:
-                self.class_name_mappings[task_name] = mapping
+        print(f'Tasks: {self.tasks}')
 
     def _iter_dataset_dirs(self):
-        for section, tasks in self.dataset_dirs.items():
-            for task_name, dataset_dirs in tasks.items():
-                for dataset_dir in dataset_dirs:
-                    yield section, task_name, dataset_dir
-
-    def _load_classes(self, classes_path):
-        with classes_path.open(newline="", encoding="utf-8") as file:
-            rows = list(csv.DictReader(file))
-
-        required = {"class_id", "class_name"}
-        if not rows or not required.issubset(rows[0]):
-            raise ValueError(f"{classes_path} must contain: {sorted(required)}")
-
-        classes = sorted(rows, key=lambda row: int(row["class_id"]))
-        class_ids = [int(row["class_id"]) for row in classes]
-        if class_ids != list(range(len(classes))):
-            raise ValueError("class_id values must be consecutive and start at 0")
-        if len(set(row["class_name"] for row in classes)) != len(classes):
-            raise ValueError("class_name values must be unique")
-
-        return {
-            int(row["class_id"]): row["class_name"]
-            for row in classes
-        }
+        for section, dataset_dirs in self.dataset_dirs.items():
+            for dataset_dir in dataset_dirs:
+                yield section, dataset_dir
 
     def _load_patient_groups(self, manifest, dataset_dir):
         """Return the patient ID of every manifest row (same order as the manifest)."""
@@ -115,8 +84,7 @@ class SegmentationDataModule(pl.LightningDataModule):
 
         GroupKFold (no shuffle) assigns patients greedily so every fold gets a similar
         number of images. Splitting all datasets jointly keeps a patient in the same fold
-        everywhere (e.g. thyroid and nodule datasets of the same patients).
-        Returns the set of validation patients for each of the first n_folds folds.
+        everywhere. Returns the set of validation patients for each of the first n_folds folds.
         """
         if not split_sources:
             return []
@@ -135,38 +103,42 @@ class SegmentationDataModule(pl.LightningDataModule):
                 print(f"    {source['dataset_dir'].name}: {n_val}/{n_all} images ({n_val / n_all:.0%})")
         return val_patients
 
-    def _per_sample_class_counts(self, dataset_dir, sample_ids, task_name):
+    def _per_sample_class_counts(self, dataset_dir, sample_ids):
+        """{task: [N, num_classes]} pixel counts per sample."""
         dataset = SegmentationDataset(
             dataset_dir,
             sample_ids.tolist(),
             self.dataset_config["image_size"],
             self.num_classes,
-            task_name,
         )
-        return np.stack([
-            np.bincount(mask.ravel(), minlength=self.num_classes)
-            for mask in dataset.iter_masks()
-        ]).astype(np.int64)
+        counts = {}
+        for task_name in dataset.tasks:
+            counts[task_name] = np.stack([
+                np.bincount(mask.ravel(), minlength=self.num_classes)
+                for mask in dataset.iter_masks(task_name)
+            ]).astype(np.int64)
+        return counts
 
     def _prepare_sources(self):
         """Read manifests, compute folds and per-sample class counts once for all folds."""
         self.sources = []
-        for section, task_name, dataset_dir in self._iter_dataset_dirs():
+        for section, dataset_dir in self._iter_dataset_dirs():
             if section not in ("split", "train", "val"):
                 raise ValueError(f"Unknown dataset section: {section}")
 
-            manifest = pd.read_csv(dataset_dir / "manifest.csv")
+            manifest = read_manifest(dataset_dir)
+            tasks = manifest_tasks(manifest)
             source = {
                 "section": section,
-                "task_name": task_name,
                 "dataset_dir": dataset_dir,
+                "tasks": tasks,
                 "sample_ids": manifest["sample_id"].to_numpy(),
             }
             if section == "split":
                 source["groups"] = self._load_patient_groups(manifest, dataset_dir)
             if section in ("split", "train"):
                 source["class_counts"] = self._per_sample_class_counts(
-                    dataset_dir, source["sample_ids"], task_name
+                    dataset_dir, source["sample_ids"]
                 )
             self.sources.append(source)
 
@@ -192,18 +164,14 @@ class SegmentationDataModule(pl.LightningDataModule):
         val_datasets = []
         class_counts = {
             task_name: np.zeros(self.num_classes, dtype=np.int64)
-            for task_name in self.class_name_mappings
+            for task_name in self.tasks
         }
         self.class_weights = {}
         self.splits = []
-        self.dataset_info = {
-            task_name: {"classes": mapping, "sources": []}
-            for task_name, mapping in self.class_name_mappings.items()
-        }
+        self.dataset_info = {"tasks": {}, "sources": []}
 
         for source in self.sources:
             section = source["section"]
-            task_name = source["task_name"]
             dataset_dir = source["dataset_dir"]
             sample_ids = source["sample_ids"]
             all_idx = np.arange(len(sample_ids))
@@ -223,7 +191,7 @@ class SegmentationDataModule(pl.LightningDataModule):
                     "train": sample_ids[train_idx].tolist(),
                     "val": sample_ids[val_idx].tolist(),
                 }
-                self.splits.append((task_name, split))
+                self.splits.append(split)
             elif section == "train":
                 train_idx, val_idx = all_idx, no_idx
             else:
@@ -235,10 +203,10 @@ class SegmentationDataModule(pl.LightningDataModule):
                     sample_ids[train_idx].tolist(),
                     self.dataset_config["image_size"],
                     self.num_classes,
-                    task_name,
                     augmentation=self.dataset_config["augmentation"],
                 ))
-                class_counts[task_name] += source["class_counts"][train_idx].sum(axis=0)
+                for task_name in source["tasks"]:
+                    class_counts[task_name] += source["class_counts"][task_name][train_idx].sum(axis=0)
 
             if len(val_idx):
                 val_datasets.append(SegmentationDataset(
@@ -246,10 +214,9 @@ class SegmentationDataModule(pl.LightningDataModule):
                     sample_ids[val_idx].tolist(),
                     self.dataset_config["image_size"],
                     self.num_classes,
-                    task_name,
                 ))
 
-            self.dataset_info[task_name]["sources"].append({
+            self.dataset_info["sources"].append({
                 "dataset_dir": str(dataset_dir),
                 "section": section,
                 "fold": fold if split else None,
@@ -258,16 +225,22 @@ class SegmentationDataModule(pl.LightningDataModule):
                 "num_samples": len(sample_ids),
                 "num_train": len(train_idx),
                 "num_val": len(val_idx),
+                "tasks": source["tasks"],
             })
 
         for task_name, counts in class_counts.items():
-            frequencies = np.maximum(counts, 1) / max(counts.sum(), 1)
+            if counts.sum() == 0:
+                raise ValueError(f"Task '{task_name}' has no training masks in fold {fold}")
+            frequencies = np.maximum(counts, 1) / counts.sum()
             weights = 1 / np.power(frequencies, self.config["loss"]["class_weight_power"])
             weights = torch.tensor(weights / weights.mean(), dtype=torch.float32)
 
             self.class_weights[task_name] = weights
-            self.dataset_info[task_name]["class_counts"] = counts.tolist()
-            self.dataset_info[task_name]["class_weights"] = weights.tolist()
+            self.dataset_info["tasks"][task_name] = {
+                "classes": self.class_name_mappings[task_name],
+                "class_counts": counts.tolist(),
+                "class_weights": weights.tolist(),
+            }
 
         self.train_dataset = ConcatDataset(train_datasets)
         self.val_dataset = ConcatDataset(val_datasets)
@@ -286,7 +259,7 @@ class SegmentationDataModule(pl.LightningDataModule):
             self.train_dataset,
             shuffle=True,
             generator=self.generator,
-            collate_fn=segmentation_collate,
+            collate_fn=self.collate,
             **self._loader_kwargs(),
         )
 
@@ -294,6 +267,6 @@ class SegmentationDataModule(pl.LightningDataModule):
         return DataLoader(
             self.val_dataset,
             shuffle=False,
-            collate_fn=segmentation_collate,
+            collate_fn=self.collate,
             **self._loader_kwargs(),
         )

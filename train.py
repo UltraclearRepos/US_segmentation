@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime
 import json
+from pathlib import Path
 import shutil
 
 import numpy as np
@@ -36,8 +37,8 @@ def train_fold(config, run_dir, data_module, fold):
 
     data_module.set_fold(fold)
     save_json(output_dir / "dataset_info.json", data_module.dataset_info)
-    for index, (task_name, split) in enumerate(data_module.splits, start=1):
-        save_json(output_dir / f"{task_name}_{index}_split.json", split)
+    for index, split in enumerate(data_module.splits, start=1):
+        save_json(output_dir / f"split_{index}_{Path(split['dataset_dir']).name}.json", split)
 
     logger = TensorBoardLogger(
         save_dir=output_dir,
@@ -86,7 +87,7 @@ def main():
 
     config = load_config(args.config)
 
-    if not any(paths for tasks in config["datasets"].values() for paths in tasks.values()):
+    if not any(config["datasets"].values()):
         raise ValueError("Configure at least one dataset")
 
     run_name = str(config["run_name"])

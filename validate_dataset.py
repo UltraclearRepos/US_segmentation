@@ -8,7 +8,7 @@ import torch
 from torch.utils.data import ConcatDataset
 
 from src.utils.config import fold_dir, load_config
-from src.data_pipeline.dataset import SegmentationDataset
+from src.data_pipeline.dataset import SegmentationDataset, read_manifest
 from src.evaluation.diagnostics import generate_validation_diagnostics
 from src.model.model_wrapper import SegmentationModelWrapper
 from validate import find_checkpoint
@@ -20,7 +20,6 @@ def parse_args():
     parser.add_argument("--dataset-dir", required=True, help="Path to a prepared dataset.")
     parser.add_argument("--fold", type=int, default=0, help="Fold to use when the run used cross-validation.")
     parser.add_argument("--checkpoint-name", help="Optional checkpoint file name.")
-    parser.add_argument("--task", required=True, help="Task head to use (e.g. thyroid, nodule).")
     return parser.parse_args()
 
 
@@ -54,19 +53,20 @@ def main():
     del checkpoint
     model.to("cuda" if torch.cuda.is_available() else "cpu")
 
-    task_name = args.task
-    if task_name not in model.class_name_mappings:
-        raise ValueError(f"Task '{task_name}' not in model tasks: {sorted(model.class_name_mappings)}")
-
-    sample_ids = pd.read_csv(dataset_dir / "manifest.csv")["sample_id"].tolist()
+    sample_ids = read_manifest(dataset_dir)["sample_id"].tolist()
     dataset = SegmentationDataset(
         dataset_dir,
         sample_ids,
         config["data"]["image_size"],
         model.hparams["num_classes"],
-        task_name,
     )
-    print(f"Running task '{task_name}' on {len(dataset)} samples from {dataset_dir}")
+    tasks = [task for task in dataset.tasks if task in model.task_names]
+    skipped = [task for task in dataset.tasks if task not in model.task_names]
+    if not tasks:
+        raise ValueError(f"Dataset tasks {dataset.tasks} not in model tasks: {model.task_names}")
+    if skipped:
+        print(f"Skipping tasks the model was not trained on: {skipped}")
+    print(f"Running tasks {tasks} on {len(dataset)} samples from {dataset_dir}")
 
     sample_subdirs = load_patients(dataset_dir)
     generate_validation_diagnostics(

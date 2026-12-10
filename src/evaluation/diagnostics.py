@@ -51,10 +51,11 @@ def _save_comparison(image_path, prediction, target, output_path):
 
 @torch.inference_mode()
 def generate_validation_diagnostics(model, val_dataset, run_dir, output_dir, sample_subdirs=None):
-    """Run inference and save one side-by-side PNG for every validation sample.
+    """Run inference once per image and save a side-by-side PNG for every task mask.
 
-    sample_subdirs optionally maps str(sample_id) to an extra subdirectory
-    (e.g. patient ID) placed inside the task directory.
+    Output: <output_dir>/<task>/[<subdir>/]<sample_id>.png for each task of the
+    dataset the model has a head for. sample_subdirs optionally maps
+    str(sample_id) to an extra subdirectory (e.g. patient ID).
     """
     output_dir = Path(run_dir) / "diagnostics" / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -63,8 +64,11 @@ def generate_validation_diagnostics(model, val_dataset, run_dir, output_dir, sam
     inference_times = []
 
     for dataset in val_dataset.datasets:
+        tasks = [task for task in dataset.tasks if task in model.task_names]
+        if not tasks:
+            continue
         for position, (sample_id, sample) in enumerate(dataset.samples.iterrows()):
-            image, _, original_mask, task_name = dataset[position]
+            image, _, original_masks = dataset.get_sample(position, augment=False)
             image = image.unsqueeze(0).to(device)
 
             if device.type == "cuda":
@@ -75,26 +79,27 @@ def generate_validation_diagnostics(model, val_dataset, run_dir, output_dir, sam
                 torch.cuda.synchronize(device)
             inference_times.append(perf_counter() - start)
 
-            logits = outputs[task_name]
-            prediction = logits.argmax(dim=1, keepdim=True).float()
-            prediction = F.interpolate(
-                prediction,
-                size=original_mask.shape,
-                mode="nearest",
-            )[0, 0].cpu().numpy().astype(np.uint8)
+            for task_name in tasks:
+                original_mask = original_masks[task_name]
+                prediction = outputs[task_name].argmax(dim=1, keepdim=True).float()
+                prediction = F.interpolate(
+                    prediction,
+                    size=original_mask.shape,
+                    mode="nearest",
+                )[0, 0].cpu().numpy().astype(np.uint8)
 
-            sample_dir = output_dir / task_name
-            if sample_subdirs is not None:
-                sample_dir = sample_dir / sample_subdirs[str(sample_id)]
-            output_path = sample_dir / f"{str(sample_id)}.png"
-            output_path.parent.mkdir(parents=True, exist_ok=True)
+                sample_dir = output_dir / task_name
+                if sample_subdirs is not None:
+                    sample_dir = sample_dir / sample_subdirs[str(sample_id)]
+                output_path = sample_dir / f"{str(sample_id)}.png"
+                output_path.parent.mkdir(parents=True, exist_ok=True)
 
-            _save_comparison(
-                sample["image_path"],
-                prediction,
-                original_mask.numpy(),
-                output_path,
-            )
+                _save_comparison(
+                    sample["image_path"],
+                    prediction,
+                    original_mask.numpy(),
+                    output_path,
+                )
 
     print(f"Saved validation diagnostics to {output_dir}")
     if inference_times:

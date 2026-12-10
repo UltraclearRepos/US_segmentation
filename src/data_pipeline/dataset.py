@@ -1,4 +1,8 @@
-"""PyTorch dataset for an already prepared segmentation dataset."""
+"""PyTorch dataset for an already prepared segmentation dataset.
+
+Every manifest column named <task>_mask_path is one task (model head); every
+sample of the dataset has a mask for each of its tasks.
+"""
 
 from pathlib import Path
 import random
@@ -10,23 +14,45 @@ from PIL import Image, ImageFilter
 from torch.utils.data import Dataset
 
 
+MASK_COLUMN_SUFFIX = "_mask_path"
+
+
+def manifest_tasks(manifest):
+    """Task names declared by a manifest's <task>_mask_path columns."""
+    return [
+        column[: -len(MASK_COLUMN_SUFFIX)]
+        for column in manifest.columns
+        if column.endswith(MASK_COLUMN_SUFFIX)
+    ]
+
+
+def read_manifest(dataset_dir):
+    manifest_path = Path(dataset_dir) / "manifest.csv"
+    manifest = pd.read_csv(manifest_path, dtype={"sample_id": str})
+    if "mask_path" in manifest.columns:
+        raise ValueError(
+            f"{manifest_path} uses the old single 'mask_path' format; "
+            "prepare it again with masks_<task> folders"
+        )
+    if not manifest_tasks(manifest):
+        raise ValueError(f"{manifest_path} has no <task>{MASK_COLUMN_SUFFIX} columns")
+    if manifest.isna().any().any():
+        raise ValueError(f"{manifest_path} has empty cells; every sample needs every mask")
+    return manifest
+
 
 class SegmentationDataset(Dataset):
-    def __init__(
-        self, dataset_dir, sample_ids, image_size, num_classes, task_name, augmentation=None
-    ):
+    def __init__(self, dataset_dir, sample_ids, image_size, num_classes, augmentation=None):
         self.image_size = image_size
         self.num_classes = num_classes
-        self.task_name = task_name
         self.augmentation = augmentation
 
         dataset_dir = Path(dataset_dir)
-        manifest = pd.read_csv(dataset_dir / "manifest.csv").set_index("sample_id")
-        self.samples = manifest.loc[sample_ids].copy()
-        for column in ("image_path", "mask_path"):
-            self.samples[column] = self.samples[column].map(
-                lambda path: dataset_dir / path
-            )
+        manifest = read_manifest(dataset_dir)
+        self.tasks = manifest_tasks(manifest)
+        self.samples = manifest.set_index("sample_id").loc[[str(i) for i in sample_ids]].copy()
+        for column in ["image_path"] + [f"{task}{MASK_COLUMN_SUFFIX}" for task in self.tasks]:
+            self.samples[column] = self.samples[column].map(lambda path: dataset_dir / path)
 
 
     def _resize(self, array, is_mask):
@@ -36,7 +62,7 @@ class SegmentationDataset(Dataset):
         dtype = np.uint8 if is_mask else np.float32
         return np.asarray(image.resize((width, height), mode), dtype=dtype)
 
-    
+
     def _load_image(self, path):
         with Image.open(path) as image:
             array = np.asarray(image.convert("L"), dtype=np.float32)
@@ -54,17 +80,18 @@ class SegmentationDataset(Dataset):
         return mask
 
 
-    def iter_masks(self):
-        for path in self.samples["mask_path"]:
-            mask = self._load_mask(path)
-            yield self._resize(mask, is_mask=True).astype(np.int64)
+    def iter_masks(self, task_name):
+        """Yield the resized mask of every sample for one task."""
+        for path in self.samples[f"{task_name}{MASK_COLUMN_SUFFIX}"]:
+            yield self._resize(self._load_mask(path), is_mask=True).astype(np.int64)
 
 
-    def _augment(self, image, mask):
+    def _augment(self, image, masks):
+        """Augment the image; geometric transforms are applied identically to every mask."""
         # Horizontal flip
         if random.random() < self.augmentation["flip"]["probability"]:
             image = np.flip(image, 1).copy()
-            mask = np.flip(mask, 1).copy()
+            masks = {task: np.flip(mask, 1).copy() for task, mask in masks.items()}
 
         # Rotation
         if random.random() < self.augmentation["rotation"]["probability"]:
@@ -72,13 +99,15 @@ class SegmentationDataset(Dataset):
             angle = random.uniform(-max_angle, max_angle)
 
             image_pil = Image.fromarray(np.clip(image * 255.0, 0, 255).astype(np.uint8), "L")
-            mask_pil = Image.fromarray(mask.astype(np.uint8), "L")
-
             image_pil = image_pil.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=0)
-            mask_pil = mask_pil.rotate(angle, resample=Image.Resampling.NEAREST, fillcolor=0)
-
             image = np.asarray(image_pil, dtype=np.float32) / 255.0
-            mask = np.asarray(mask_pil, dtype=np.int64)
+
+            rotated = {}
+            for task, mask in masks.items():
+                mask_pil = Image.fromarray(mask.astype(np.uint8), "L")
+                mask_pil = mask_pil.rotate(angle, resample=Image.Resampling.NEAREST, fillcolor=0)
+                rotated[task] = np.asarray(mask_pil, dtype=np.int64)
+            masks = rotated
 
         # Intensity scaling and shifting
         if random.random() < self.augmentation["intensity"]["probability"]:
@@ -107,27 +136,59 @@ class SegmentationDataset(Dataset):
             image_pil = image_pil.filter(ImageFilter.GaussianBlur(radius=radius))
 
             image = np.asarray(image_pil, dtype=np.float32) / 255.0
-        
-        return image.astype(np.float32), mask.astype(np.int64)
+
+        return image.astype(np.float32), {task: mask.astype(np.int64) for task, mask in masks.items()}
 
 
     def __len__(self):
         return len(self.samples)
 
 
-    def __getitem__(self, index):
+    def get_sample(self, index, augment=True):
+        """Return (image [1,H,W], {task: resized mask}, {task: original-size mask})."""
         sample = self.samples.iloc[index]
         image = self._load_image(sample["image_path"])
-        original_mask = self._load_mask(sample["mask_path"])
-        mask = self._resize(original_mask, is_mask=True).astype(np.int64)
+        original_masks = {
+            task_name: self._load_mask(sample[f"{task_name}{MASK_COLUMN_SUFFIX}"])
+            for task_name in self.tasks
+        }
+        masks = {
+            task_name: self._resize(mask, is_mask=True).astype(np.int64)
+            for task_name, mask in original_masks.items()
+        }
 
-        if self.augmentation and self.augmentation["enabled"]:
-            image, mask = self._augment(image, mask)
+        if augment and self.augmentation and self.augmentation["enabled"]:
+            image, masks = self._augment(image, masks)
 
-        image_tensor = torch.from_numpy(image).float()
-        image_tensor = image_tensor.unsqueeze(0)
+        image_tensor = torch.from_numpy(image).float().unsqueeze(0)
+        mask_tensors = {task: torch.from_numpy(mask).long() for task, mask in masks.items()}
+        original_tensors = {task: torch.from_numpy(mask).long() for task, mask in original_masks.items()}
+        return image_tensor, mask_tensors, original_tensors
 
-        mask_tensor = torch.from_numpy(mask).long()
-        original_mask_tensor = torch.from_numpy(original_mask).long()
 
-        return image_tensor, mask_tensor, original_mask_tensor, self.task_name
+    def __getitem__(self, index):
+        return self.get_sample(index)
+
+
+class SegmentationCollate:
+    """Batch samples with different mask sets.
+
+    A batch can mix datasets with different tasks. Returns images [B,1,H,W],
+    masks {task: [B,H,W]}, original_masks {task: list of tensors or None} and
+    has_mask {task: [B] bool}. Missing masks are zero-filled; use has_mask to skip them.
+    """
+
+    def __init__(self, tasks):
+        self.tasks = list(tasks)
+
+    def __call__(self, batch):
+        images, masks, original_masks = zip(*batch)
+        images = torch.stack(images)
+        empty = torch.zeros(images.shape[-2:], dtype=torch.long)
+
+        batch_masks, batch_originals, has_mask = {}, {}, {}
+        for task in self.tasks:
+            has_mask[task] = torch.tensor([task in sample for sample in masks], dtype=torch.bool)
+            batch_masks[task] = torch.stack([sample.get(task, empty) for sample in masks])
+            batch_originals[task] = [sample.get(task) for sample in original_masks]
+        return images, batch_masks, batch_originals, has_mask

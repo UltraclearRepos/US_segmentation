@@ -33,27 +33,25 @@ def load_config(path):
     seen_paths = {}
 
     for section in dataset_sections:
-        resolved_datasets[section] = {}
+        dataset_paths = datasets[section]
+        if not isinstance(dataset_paths, list):
+            raise ValueError(
+                f"Config 'datasets.{section}' must be a list of dataset paths "
+                "(tasks come from the <task>_mask_path columns of each manifest)"
+            )
 
-        for task_name, dataset_paths in datasets[section].items():
-            if not isinstance(dataset_paths, list):
-                raise ValueError(f"Config 'datasets' section '{section}' must contain a list of paths for each task")
+        resolved_datasets[section] = []
+        for dataset_path in dataset_paths:
+            resolved_dataset_path = (PROJECT_ROOT / dataset_path).resolve()
 
-            resolved_paths = []
+            if resolved_dataset_path in seen_paths:
+                raise ValueError(
+                    f"Dataset path '{resolved_dataset_path}' is used in both "
+                    f"'{seen_paths[resolved_dataset_path]}' and '{section}'"
+                )
 
-            for dataset_path in dataset_paths:
-                resolved_dataset_path = (PROJECT_ROOT / dataset_path).resolve()
-
-                if resolved_dataset_path in seen_paths:
-                    previous_section, previous_task = seen_paths[resolved_dataset_path]
-                    raise ValueError(
-                        f"Dataset path '{resolved_dataset_path}' is used in both '{previous_section}/{previous_task}' and '{section}/{task_name}'"
-                    )
-
-                seen_paths[resolved_dataset_path] = (section, task_name)
-                resolved_paths.append(resolved_dataset_path)
-
-            resolved_datasets[section][task_name] = resolved_paths
+            seen_paths[resolved_dataset_path] = section
+            resolved_datasets[section].append(resolved_dataset_path)
 
     config["datasets"] = resolved_datasets
 
@@ -76,7 +74,7 @@ def _validate_cross_validation(config):
     if not is_int(n_folds) or not 1 <= n_folds <= n_splits:
         raise ValueError("cross_validation.n_folds must be an integer in [1, n_splits]")
 
-    if n_folds > 1 and not any(config["datasets"]["split"].values()):
+    if n_folds > 1 and not config["datasets"]["split"]:
         raise ValueError("cross_validation.n_folds > 1 requires at least one dataset in 'datasets.split'")
 
 

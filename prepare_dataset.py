@@ -1,4 +1,13 @@
-"""Prepare images, remap masks and create a manifest for segmentation."""
+"""Prepare images, binarize masks and create a manifest for segmentation.
+
+Source layout:
+    images/              ultrasound images
+    masks_<task>/        one or more mask folders, e.g. masks_thyroid/, masks_nodule/
+    ...                  any other files (e.g. patients.csv) are copied as-is
+
+Every mask folder must contain exactly one mask per image. Output manifest columns:
+    sample_id, image_path, <task>_mask_path...
+"""
 
 import argparse
 from pathlib import Path
@@ -10,30 +19,8 @@ from PIL import Image
 
 
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
-CLASS_COLUMNS = ["class_id", "class_name", "source_value"]
-
-
-def load_classes(path):
-    classes = pd.read_csv(path)
-    if classes.empty or not set(CLASS_COLUMNS).issubset(classes.columns):
-        raise ValueError(f"{path} must contain: {CLASS_COLUMNS}")
-
-    classes = classes[CLASS_COLUMNS].copy()
-    classes[["class_id", "source_value"]] = classes[
-        ["class_id", "source_value"]
-    ].astype(int)
-    classes["class_name"] = classes["class_name"].astype(str).str.strip()
-    classes = classes.sort_values("class_id").reset_index(drop=True)
-
-    if classes["class_id"].tolist() != list(range(len(classes))):
-        raise ValueError("class_id values must be consecutive and start at 0")
-    if classes["class_name"].eq("").any() or classes.duplicated().any():
-        raise ValueError("Class rows must be non-empty and unique")
-    if classes["class_name"].duplicated().any() or classes["source_value"].duplicated().any():
-        raise ValueError("class_name and source_value values must be unique")
-    if not classes["source_value"].between(0, 255).all() or len(classes) > 256:
-        raise ValueError("Grayscale masks support values from 0 to 255")
-    return classes
+MASK_DIR_PREFIX = "masks_"
+MASK_COLUMN_SUFFIX = "_mask_path"
 
 
 def supported_files(directory):
@@ -51,80 +38,79 @@ def supported_files(directory):
     )
 
 
-def build_pairs(source_dir):
-    images_dir, masks_dir = source_dir / "images", source_dir / "masks"
-    images, all_masks = supported_files(images_dir), set(supported_files(masks_dir))
+def find_mask_dirs(source_dir):
+    """Map task name -> mask folder for every masks_<task>/ folder."""
+    if (source_dir / "masks").exists():
+        raise ValueError(
+            f"{source_dir / 'masks'}: rename it to masks_<task> (e.g. masks_thyroid, masks_nodule)"
+        )
+    mask_dirs = {
+        path.name[len(MASK_DIR_PREFIX):]: path
+        for path in sorted(source_dir.iterdir())
+        if path.is_dir() and path.name.startswith(MASK_DIR_PREFIX)
+    }
+    if not mask_dirs or "" in mask_dirs:
+        raise ValueError(f"Expected one or more masks_<task> folders in {source_dir}")
+    return mask_dirs
+
+
+def build_samples(source_dir, mask_dirs):
+    """One row per image with the matching mask path per task."""
+    images = supported_files(source_dir / "images")
     if not images:
-        raise ValueError(f"No supported files in {images_dir}")
+        raise ValueError(f"No supported files in {source_dir / 'images'}")
 
-    pairs, paired_masks, sample_ids = [], set(), set()
-    for image_path in images:
-        if image_path.stem in sample_ids:
-            raise ValueError(f"Duplicate image name without extension: {image_path.stem}")
-        sample_ids.add(image_path.stem)
-        matching_masks = {
-            path
-            for path in masks_dir.glob(f"{image_path.stem}.*")
-            if path.is_file() and path.suffix.lower() in EXTENSIONS
-        }
-        if len(matching_masks) != 1:
-            raise ValueError(
-                f"Expected one mask for {image_path.name}, found {len(matching_masks)}"
-            )
-        mask_path = matching_masks.pop()
-        pairs.append((image_path.stem, image_path, mask_path))
-        paired_masks.add(mask_path)
+    stems = [path.stem for path in images]
+    duplicates = sorted({stem for stem in stems if stems.count(stem) > 1})
+    if duplicates:
+        raise ValueError(f"Duplicate image names without extension: {duplicates}")
 
-    orphan_masks = sorted(path.name for path in all_masks - paired_masks)
-    if orphan_masks:
-        raise ValueError(f"Masks without images: {orphan_masks}")
-    return pd.DataFrame(pairs, columns=["sample_id", "image_source", "mask_source"])
+    samples = pd.DataFrame({"sample_id": stems, "image_source": images})
+    for task_name, mask_dir in mask_dirs.items():
+        masks_by_stem = {}
+        for mask_path in supported_files(mask_dir):
+            if mask_path.stem in masks_by_stem:
+                raise ValueError(f"Multiple masks for {mask_path.stem} in {mask_dir}")
+            masks_by_stem[mask_path.stem] = mask_path
+
+        orphan_masks = sorted(set(masks_by_stem) - set(stems))
+        missing_masks = sorted(set(stems) - set(masks_by_stem))
+        if orphan_masks:
+            raise ValueError(f"Masks without images in {mask_dir}: {orphan_masks}")
+        if missing_masks:
+            raise ValueError(f"Images without a mask in {mask_dir}: {missing_masks}")
+        samples[task_name] = [masks_by_stem[stem] for stem in stems]
+    return samples
 
 
-def remap_mask(path, mapping):
+def binarize_mask(path):
     with Image.open(path) as image:
         mask = np.asarray(image.convert("L"), dtype=np.uint8)
-
-    mask = np.where(mask >= 128, 255, 0).astype(np.uint8)  # Binarize the mask
-
-    unknown = sorted(int(value) for value in set(np.unique(mask)) - set(mapping))
-    if unknown:
-        raise ValueError(f"Unknown source values {unknown} in mask: {path}")
-
-    result = np.empty_like(mask)
-    for source_value, class_id in mapping.items():
-        result[mask == source_value] = class_id
-    return result
+    return (mask >= 128).astype(np.uint8)
 
 
 def prepare_dataset(source_dir, output_dir):
     source_dir = source_dir.resolve()
-
     output_dir = output_dir.resolve()
-    required = [source_dir / "images", source_dir / "masks", source_dir / "classes.csv"]
-    missing = [path for path in required if not path.exists()]
+
     if source_dir == output_dir:
         raise ValueError("Source and output directories must be different")
     if source_dir in output_dir.parents:
         raise ValueError("Output directory must not be inside the source directory")
-    if missing:
-        raise FileNotFoundError(f"Missing source dataset entries: {missing}")
+    if not (source_dir / "images").is_dir():
+        raise FileNotFoundError(f"Missing source images folder: {source_dir / 'images'}")
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"Output directory is not empty: {output_dir}")
 
-    classes = load_classes(source_dir / "classes.csv")
-    pairs = build_pairs(source_dir)
-
-    mapping = dict(zip(classes["source_value"], classes["class_id"]))
-    masks = {
-        row.sample_id: remap_mask(row.mask_source, mapping)
-        for row in pairs.itertuples()
-    }
+    mask_dirs = find_mask_dirs(source_dir)
+    samples = build_samples(source_dir, mask_dirs)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     for source_entry in source_dir.iterdir():
-        if source_entry.name == "masks":
+        if source_entry.name in {mask_dir.name for mask_dir in mask_dirs.values()}:
             continue
+        if source_entry.name == "classes.csv":
+            continue  # classes are implied: 0 = background, 1 = task
 
         output_entry = output_dir / source_entry.name
         if source_entry.is_dir():
@@ -132,20 +118,23 @@ def prepare_dataset(source_dir, output_dir):
         else:
             shutil.copy2(source_entry, output_entry)
 
-    (output_dir / "masks").mkdir()
+    manifest = pd.DataFrame({
+        "sample_id": samples["sample_id"],
+        "image_path": [
+            (Path("images") / path.name).as_posix() for path in samples["image_source"]
+        ],
+    })
+    for task_name, mask_dir in mask_dirs.items():
+        (output_dir / mask_dir.name).mkdir()
+        mask_paths = []
+        for sample_id, mask_source in zip(samples["sample_id"], samples[task_name]):
+            mask_target = Path(mask_dir.name) / f"{sample_id}.png"
+            Image.fromarray(binarize_mask(mask_source), mode="L").save(output_dir / mask_target)
+            mask_paths.append(mask_target.as_posix())
+        manifest[f"{task_name}{MASK_COLUMN_SUFFIX}"] = mask_paths
 
-    image_paths, mask_paths = [], []
-    for row in pairs.itertuples():
-        image_target = output_dir / "images" / row.image_source.name
-        mask_target = output_dir / "masks" / f"{row.sample_id}.png"
-        Image.fromarray(masks[row.sample_id], mode="L").save(mask_target)
-        image_paths.append(image_target.relative_to(output_dir).as_posix())
-        mask_paths.append(mask_target.relative_to(output_dir).as_posix())
-
-    manifest = pairs[["sample_id"]].copy()
-    manifest["image_path"], manifest["mask_path"] = image_paths, mask_paths
     manifest.to_csv(output_dir / "manifest.csv", index=False)
-    print(f"Prepared {len(manifest)} samples in: {output_dir}")
+    print(f"Prepared {len(manifest)} samples with tasks {list(mask_dirs)} in: {output_dir}")
     return output_dir
 
 

@@ -39,6 +39,12 @@ class SegmentationModelWrapper(pl.LightningModule):
         )
 
         self.model = UNet(**model_config)
+        missing_heads = [
+            task_name for task_name in self.task_names
+            if not hasattr(self.model, f"{task_name}_head")
+        ]
+        if missing_heads:
+            raise ValueError(f"Model has no head for tasks: {missing_heads}")
         self.criteria = torch.nn.ModuleDict(
             {
                 task_name: CombinedLoss(
@@ -72,38 +78,31 @@ class SegmentationModelWrapper(pl.LightningModule):
     def forward(self, images):
         return self.model(images)
 
-    @staticmethod
-    def _select_task(task_names, task_name, device):
-        return torch.tensor(
-            [name == task_name for name in task_names],
-            dtype=torch.bool,
-            device=device,
-        )
-
-    def _compute_loss(self, outputs, masks, task_names):
+    def _compute_loss(self, outputs, masks, has_mask):
+        """Mean over tasks of each head's loss on the samples that have a mask for it."""
         losses = []
         for task_name in self.task_names:
-            selected = self._select_task(task_names, task_name, masks.device)
+            selected = has_mask[task_name]
             if selected.any():
                 losses.append(
                     self.criteria[task_name](
                         outputs[task_name][selected],
-                        masks[selected],
+                        masks[task_name][selected],
                     )
                 )
         return torch.stack(losses).mean()
 
     def training_step(self, batch, batch_idx):
-        images, masks, _, task_names = batch
+        images, masks, _, has_mask = batch
 
         outputs = self(images)
-        loss = self._compute_loss(outputs, masks, task_names)
+        loss = self._compute_loss(outputs, masks, has_mask)
 
         for task_name in self.task_names:
-            selected = self._select_task(task_names, task_name, masks.device)
+            selected = has_mask[task_name]
             if selected.any():
                 predictions = outputs[task_name][selected].argmax(dim=1)
-                self.train_metrics[task_name].update(predictions, masks[selected])
+                self.train_metrics[task_name].update(predictions, masks[task_name][selected])
         self.log(
             "train/loss",
             loss,
@@ -119,17 +118,18 @@ class SegmentationModelWrapper(pl.LightningModule):
         self._log_task_metrics(self.train_metrics, "train")
 
     def validation_step(self, batch, batch_idx):
-        images, resized_masks, original_masks, task_names = batch
+        images, resized_masks, original_masks, has_mask = batch
 
         outputs = self(images)
-        loss = self._compute_loss(outputs, resized_masks, task_names)
+        loss = self._compute_loss(outputs, resized_masks, has_mask)
 
         for task_name in self.task_names:
-            selected = self._select_task(task_names, task_name, resized_masks.device)
-            indices = torch.where(selected)[0]
-            predictions = outputs[task_name][selected].argmax(dim=1)
-            for prediction, index in zip(predictions, indices.tolist()):
-                original_mask = original_masks[index]
+            indices = torch.where(has_mask[task_name])[0].tolist()
+            if not indices:
+                continue
+            predictions = outputs[task_name][indices].argmax(dim=1)
+            for prediction, index in zip(predictions, indices):
+                original_mask = original_masks[task_name][index].to(prediction.device)
                 prediction_at_original_size = F.interpolate(
                     prediction[None, None].float(),
                     size=original_mask.shape,
@@ -160,6 +160,8 @@ class SegmentationModelWrapper(pl.LightningModule):
         foreground_dice = []
 
         for task_name, collection in metric_collections.items():
+            if not any(metric.update_called for metric in collection.values()):
+                continue  # no masks for this task in this stage (e.g. train-only task)
             metrics = collection.compute()
             foreground_dice.append(metrics[f"{stage}/{task_name}/mean_dice_fg"])
             for metric_name, value in metrics.items():

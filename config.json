@@ -1,16 +1,11 @@
 {
   "run_name": 1,
   "datasets": {
-    "split": {
-      "thyroid": [
-        "data/prepared/agar_dataset"
-      ],
-      "nodule": [
-        "data/prepared/agar_dataset_nodule"
-      ]
-    },
-    "train": {},
-    "val": {}
+    "split": [
+      "data/prepared/agar_dataset"
+    ],
+    "train": [],
+    "val": []
   },
   "cross_validation": {
     "n_splits": 5,
